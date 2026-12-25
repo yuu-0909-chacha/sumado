@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="robots" content="noindex">
+<title>スマド</title>
+<!-- スマドのWebXR用の入り口。GitHub Pagesに一度置けば、あとは入れかえなくて大丈夫。
+     PCとつないで、画面の中身 (web/phone.html) をPCからもらって動かすだけのページだよ -->
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-content: center; padding: 28px; box-sizing: border-box; background: #232a4d; color: #fff; text-align: center;
+    font: 16px/1.8 "Hiragino Maru Gothic ProN", "BIZ UDPGothic", sans-serif }
+</style>
+</head>
+<body>
+<p id="say">PCとつないでるよ…</p>
+<script>
+(async () => {
+'use strict'
+// ── 待ち合わせ ──
+// WebXR用のページは、このPCとは別の場所 (GitHub Pages) から来るので、つなぐ最初だけ、公開のMQTTサーバーで連絡を取りあう。
+// だれでも見られる場所だから、中身はQRコードの合言葉で暗号化する。1つ止まっていても困らないように、3つ同時に使う。
+const MEETING = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt']
+async function meetUp(secret, me, you, onMessage) {
+  const enc = new TextEncoder(), dec = new TextDecoder(), hash = async s => new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(s + secret)))
+  const room = 'sumado/' + [...(await hash('room '))].slice(0, 12).map(b => b.toString(16).padStart(2, '0')).join('') + '/'
+  const aes = await crypto.subtle.importKey('raw', await hash('aes '), 'AES-GCM', false, ['encrypt', 'decrypt'])
+  const text = s => { const b = enc.encode(s); return [b.length >> 8, b.length & 255, ...b] }
+  const packet = (type, body) => { // MQTT 3.1.1
+    const size = []
+    let n = body.length
+    do { size.push(n > 127 ? n % 128 | 128 : n); n >>= 7 } while (n)
+    return new Uint8Array([type, ...size, ...body])
+  }
+  const lines = new Set(), seen = new Set()
+  let closed = false
+  async function got(data) {
+    const id = data.subarray(0, 12).join()
+    if (seen.has(id)) return // 別のサーバーから、もう届いている
+    seen.add(id)
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: data.subarray(0, 12) }, aes, data.subarray(12)).catch(() => null)
+    if (plain && !closed) onMessage(JSON.parse(dec.decode(plain)))
+  }
+  function join(url) {
+    const ws = new WebSocket(url, 'mqtt')
+    let rest = new Uint8Array(0)
+    ws.binaryType = 'arraybuffer'
+    ws.onopen = () => ws.send(packet(0x10, [...text('MQTT'), 4, 2, 0, 60, ...text('sumado' + Math.random().toString(36).slice(2, 12))]))
+    ws.onmessage = e => {
+      rest = new Uint8Array([...rest, ...new Uint8Array(e.data)])
+      for (;;) {
+        let size = 0, i = 1, shift = 0
+        do { if (i >= rest.length) return; size |= (rest[i] & 127) << shift; shift += 7 } while (rest[i++] & 128)
+        if (rest.length < i + size) return
+        const type = rest[0] >> 4, body = rest.slice(i, i + size)
+        rest = rest.slice(i + size)
+        if (type === 2) ws.send(packet(0x82, [0, 1, ...text(room + me), 0]))
+        if (type === 9) lines.add(ws)
+        if (type === 3) got(body.slice(2 + (body[0] << 8 | body[1])))
+      }
+    }
+    ws.onclose = () => { lines.delete(ws); if (!closed) setTimeout(join, 4000, url) }
+  }
+  MEETING.forEach(join)
+  const beat = setInterval(() => lines.forEach(ws => ws.send(packet(0xc0, []))), 25000)
+  return {
+    async send(m) {
+      const iv = crypto.getRandomValues(new Uint8Array(12))
+      const data = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, enc.encode(JSON.stringify(m))))
+      lines.forEach(ws => ws.send(packet(0x30, [...text(room + you), ...iv, ...data])))
+      return lines.size
+    },
+    close() { closed = true; clearInterval(beat); lines.forEach(ws => ws.close()) },
+  }
+}
+
+const say = s => { const e = document.getElementById('say'); if (e) e.textContent = s }
+const key = new URLSearchParams(location.hash.slice(1)).get('k'), me = Math.random().toString(36).slice(2)
+if (!key) return say('PCのページに出てるQRコードから開いてね！')
+
+let pc, tries = 0
+const meeting = await meetUp(key, 'phone', 'pc', answer)
+const knock = setInterval(async () => { // PCから返事が来るまで、ときどき呼びかける
+  const lines = await meeting.send({ t: 'hello', s: me })
+  if (++tries === 6) say(lines ? 'PCから返事がないよ。PCのページを開いて「画面をえらぶ」が終わってるか見てね！（QRコードは、スマドを起動するたびに変わるよ）'
+    : '待ち合わせのサーバーにつながらないよ。スマホがインターネットにつながってるか見てね！')
+}, 2000)
+
+async function answer(m) {
+  if (m.t !== 'offer' || pc) return
+  clearInterval(knock)
+  pc = new RTCPeerConnection()
+  const link = window.sumado = { pc }
+  pc.ontrack = e => { link.video = e }
+  pc.ondatachannel = e => { e.channel.label === 'ctrl' ? open(link.ctrl = e.channel) : link.dc = e.channel }
+  pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') location.reload() }
+  await pc.setRemoteDescription(m.d)
+  // PCのドアをたたく。中には入れてもらえないけど、PCは「どのアドレスから来たか」を見て、スマホの場所を知る
+  const knocked = /iPhone|iPad/.test(navigator.userAgent) && m.door && fetch(`https://${m.door}/`, { mode: 'no-cors' }).catch(() => {})
+  const gathered = new Promise(r => { pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && r() })
+  await pc.setLocalDescription()
+  await Promise.race([Promise.all([gathered, knocked]), new Promise(r => setTimeout(r, 2500))])
+  const reply = { t: 'answer', d: pc.localDescription, n: m.n }
+  for (let i = 0; pc.connectionState !== 'connected'; i++) { // 届かないこともあるので、つながるまで何回か送る
+    if (i < 6) meeting.send(reply)
+    if (i === 6) say('PCは見つかったけど、つながらないよ。PCと同じWi-Fiにつないでるか見てね！')
+    await new Promise(r => setTimeout(r, 2000))
+  }
+}
+
+function open(ctrl) { // 画面の中身をもらって、このページと入れかえる
+  const parts = []
+  ctrl.onmessage = e => {
+    const m = JSON.parse(e.data)
+    if (m.t !== 'page') return
+    parts[m.i] = m.s
+    if (parts.filter(Boolean).length < m.of) return
+    meeting.close()
+    const page = new DOMParser().parseFromString(parts.join(''), 'text/html')
+    document.head.querySelector('style').remove()
+    document.head.append(...page.head.querySelectorAll('style'))
+    const scripts = [...page.querySelectorAll('script')].map(s => { s.remove(); return s.textContent })
+    document.body.replaceChildren(...page.body.childNodes)
+    for (const s of scripts) document.body.append(Object.assign(document.createElement('script'), { textContent: s }))
+  }
+  const ask = () => ctrl.send(JSON.stringify({ t: 'page' }))
+  ctrl.readyState === 'open' ? ask() : ctrl.onopen = ask
+}
+})()
+</script>
+</body>
+</html>
